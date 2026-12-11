@@ -21,10 +21,13 @@
 
 #import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
+#import <Network/Network.h>
 
 #import <arpa/inet.h>
+#import <algorithm>
 #import <atomic>
 #import <climits>
+#import <cmath>
 #import <cstdio>
 #import <cstdlib>
 #import <cstring>
@@ -36,6 +39,8 @@
 #import <pthread.h>
 #import <rfb/keysym.h>
 #import <rfb/rfb.h>
+#import <signal.h>
+#import <stdint.h>
 #import <string>
 #import <sys/socket.h>
 #import <sys/sysctl.h>
@@ -124,6 +129,7 @@ static int gRepeaterMode = 0; // 0: disabled, 1: viewer, 2: repeater
 static char *gRepeaterHost = NULL;
 static int gRepeaterPort = 5500;
 static int gRepeaterId = 12345679;
+static rfbSocket gRepeaterSocket = -1;
 
 // User notifications
 static BOOL gUserClientNotifsEnabled = YES;
@@ -353,7 +359,7 @@ static void printUsageAndExit(const char *prog) {
         "  TROLLVNC_PASSWORD                 Classic VNC password (enables VNC auth when set; first 8 chars used)\n");
     fprintf(stderr,
             "  TROLLVNC_VIEWONLY_PASSWORD        View-only password; passwords stored as [full..., view-only...]\n");
-    fprintf(stderr, "  TROLLVNC_REPEATER_RETRY_INTERVAL  Repeater retry interval (default: 0)\n\n");
+    fprintf(stderr, "  TROLLVNC_REPEATER_RETRY_INTERVAL  Max reconnect backoff in seconds (default: 30)\n\n");
 
     exit(EXIT_SUCCESS);
 }
@@ -3162,6 +3168,7 @@ static void clientGoneHook(rfbClientPtr cl) {
 
     // Stop the main run loop if this was a repeater client
     if (isRepeaterClient) {
+        gRepeaterSocket = -1;
         CFRunLoopStop(CFRunLoopGetMain());
     }
 }
@@ -3831,6 +3838,116 @@ static const long cSelectTimeout = 1e4; // 10 ms
 // Background event thread for reverse-connection mode
 static pthread_t gRfbEventThread = 0;
 static std::atomic<int> gRfbEventThreadRunning(0);
+static std::atomic<bool> gRfbServerInactive(false);
+static std::atomic<bool> gNetworkPathKnown(false);
+static std::atomic<bool> gNetworkPathAvailable(false);
+static std::atomic<bool> gReconnectWaitActive(false);
+static std::atomic<uint64_t> gNetworkPathGeneration(0);
+static std::atomic<uint64_t> gRfbEventPathGeneration(0);
+static nw_path_monitor_t gNetworkPathMonitor = NULL;
+static dispatch_queue_t gNetworkPathQueue = NULL;
+static volatile sig_atomic_t gShutdownRequested = 0;
+
+static void tvWakeReconnectWait(void) {
+    if (!gReconnectWaitActive.load(std::memory_order_acquire))
+        return;
+
+    CFRunLoopRef runLoop = CFRunLoopGetMain();
+    CFRunLoopPerformBlock(runLoop, kCFRunLoopDefaultMode, ^{
+        if (gReconnectWaitActive.exchange(false, std::memory_order_acq_rel))
+            CFRunLoopStop(runLoop);
+    });
+    CFRunLoopWakeUp(runLoop);
+}
+
+static void tvStartNetworkPathMonitor(void) {
+    if (gNetworkPathMonitor)
+        return;
+
+    nw_path_monitor_t monitor = nw_path_monitor_create();
+    if (!monitor) {
+        TVPrintError("Failed to create network path monitor");
+        return;
+    }
+
+    dispatch_queue_t queue = dispatch_queue_create("com.82flex.trollvnc.network-path", DISPATCH_QUEUE_SERIAL);
+    if (!queue) {
+        TVPrintError("Failed to create network path monitor queue");
+        return;
+    }
+
+    dispatch_semaphore_t initialPathReady = dispatch_semaphore_create(0);
+    if (!initialPathReady) {
+        TVPrintError("Failed to create network path monitor semaphore");
+        return;
+    }
+
+    __block BOOL receivedInitialPath = NO;
+    nw_path_monitor_set_queue(monitor, queue);
+    nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+        nw_path_status_t status = nw_path_get_status(path);
+        gNetworkPathAvailable.store(status != nw_path_status_unsatisfied, std::memory_order_release);
+        gNetworkPathKnown.store(true, std::memory_order_release);
+
+        if (!receivedInitialPath) {
+            receivedInitialPath = YES;
+            TVLog(@"Network path monitor started (status=%ld)", (long)status);
+            dispatch_semaphore_signal(initialPathReady);
+            tvWakeReconnectWait();
+            return;
+        }
+
+        uint64_t generation = gNetworkPathGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+        TVLog(@"Network path changed (status=%ld, generation=%llu)", (long)status,
+              (unsigned long long)generation);
+
+        tvWakeReconnectWait();
+    });
+
+    gNetworkPathMonitor = monitor;
+    gNetworkPathQueue = queue;
+    nw_path_monitor_start(monitor);
+    if (dispatch_semaphore_wait(initialPathReady, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0)
+        TVPrintError("Timed out waiting for initial network path; using TCP keepalive fallback");
+}
+
+static void tvStopNetworkPathMonitor(void) {
+    nw_path_monitor_t monitor = gNetworkPathMonitor;
+    dispatch_queue_t queue = gNetworkPathQueue;
+    gNetworkPathMonitor = NULL;
+    gNetworkPathQueue = NULL;
+
+    if (monitor)
+        nw_path_monitor_cancel(monitor);
+    if (queue)
+        dispatch_sync(queue, ^{});
+}
+
+static void tvConfigureRepeaterSocketKeepAlive(rfbSocket sock) {
+    int enabled = 1;
+    if (setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)) != 0) {
+        TVPrintError("Failed to enable TCP keepalive on repeater socket: %s", strerror(errno));
+        return;
+    }
+
+#ifdef TCP_KEEPALIVE
+    int idleSeconds = 30;
+    if (setsockopt(sock, IPPROTO_TCP, TCP_KEEPALIVE, &idleSeconds, sizeof(idleSeconds)) != 0)
+        TVPrintError("Failed to set TCP keepalive idle time: %s", strerror(errno));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intervalSeconds = 10;
+    if (setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &intervalSeconds, sizeof(intervalSeconds)) != 0)
+        TVPrintError("Failed to set TCP keepalive probe interval: %s", strerror(errno));
+#endif
+#ifdef TCP_KEEPCNT
+    int probeCount = 3;
+    if (setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &probeCount, sizeof(probeCount)) != 0)
+        TVPrintError("Failed to set TCP keepalive probe count: %s", strerror(errno));
+#endif
+
+    TVLog(@"TCP keepalive enabled for repeater connection");
+}
 
 static void *tvRfbEventThreadMain(void *arg) {
     (void)arg;
@@ -3840,8 +3957,16 @@ static void *tvRfbEventThreadMain(void *arg) {
         if (!gScreen)
             break;
         rfbProcessEvents(gScreen, cSelectTimeout);
-        if (!rfbIsActive(gScreen))
+        uint64_t pathGeneration = gNetworkPathGeneration.load(std::memory_order_acquire);
+        if (pathGeneration != gRfbEventPathGeneration.load(std::memory_order_relaxed)) {
+            gRfbEventPathGeneration.store(pathGeneration, std::memory_order_relaxed);
+            if (gRepeaterSocket >= 0 && shutdown(gRepeaterSocket, SHUT_RDWR) != 0 && errno != ENOTCONN)
+                TVPrintError("Failed to close stale repeater socket: %s", strerror(errno));
+        }
+        if (!rfbIsActive(gScreen)) {
+            gRfbServerInactive.store(true, std::memory_order_release);
             break;
+        }
     }
     CFRunLoopStop(CFRunLoopGetMain());
     gRfbEventThreadRunning.store(0, std::memory_order_relaxed);
@@ -3860,12 +3985,126 @@ static void tvStartRfbEventThread(void) {
 }
 
 static void tvStopRfbEventThread(void) {
-    if (!gRfbEventThreadRunning.exchange(0, std::memory_order_acq_rel))
-        return;
+    gRfbEventThreadRunning.store(0, std::memory_order_release);
     if (gRfbEventThread) {
         if (!pthread_equal(gRfbEventThread, pthread_self()))
             pthread_join(gRfbEventThread, NULL);
         gRfbEventThread = 0;
+    }
+}
+
+static double tvRepeaterRetryLimit(void) {
+    static const double defaultLimit = 30.0;
+    const char *value = getenv("TROLLVNC_REPEATER_RETRY_INTERVAL");
+    if (!value || !*value)
+        return defaultLimit;
+
+    char *end = NULL;
+    double parsed = strtod(value, &end);
+    if (end == value || *end != '\0' || !std::isfinite(parsed) || parsed < 1.0 || parsed > 3600.0) {
+        TVPrintError("Invalid TROLLVNC_REPEATER_RETRY_INTERVAL '%s'; using %.0f seconds", value, defaultLimit);
+        return defaultLimit;
+    }
+    return parsed;
+}
+
+static BOOL tvWaitForRepeaterRetry(double delay, uint64_t pathGeneration) {
+    if (gShutdownRequested || gNetworkPathGeneration.load(std::memory_order_acquire) != pathGeneration)
+        return YES;
+
+    TVLog(@"Retrying reverse connection in %.1f seconds", delay);
+    gReconnectWaitActive.store(true, std::memory_order_release);
+    if (gShutdownRequested || gNetworkPathGeneration.load(std::memory_order_acquire) != pathGeneration) {
+        gReconnectWaitActive.store(false, std::memory_order_release);
+        return YES;
+    }
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, delay, false);
+    gReconnectWaitActive.store(false, std::memory_order_release);
+    return gNetworkPathGeneration.load(std::memory_order_acquire) != pathGeneration;
+}
+
+static void tvWaitForNetworkPath(void) {
+    BOOL loggedWaiting = NO;
+    while (!gShutdownRequested && gNetworkPathKnown.load(std::memory_order_acquire) &&
+           !gNetworkPathAvailable.load(std::memory_order_acquire)) {
+        if (!loggedWaiting) {
+            TVLog(@"No network path; waiting for connectivity");
+            loggedWaiting = YES;
+        }
+        gReconnectWaitActive.store(true, std::memory_order_release);
+        if (gShutdownRequested || !gNetworkPathKnown.load(std::memory_order_acquire) ||
+            gNetworkPathAvailable.load(std::memory_order_acquire)) {
+            gReconnectWaitActive.store(false, std::memory_order_release);
+            continue;
+        }
+        CFRunLoopRun();
+        gReconnectWaitActive.store(false, std::memory_order_release);
+    }
+}
+
+static rfbClientPtr tvCreateReverseConnection(void) {
+    if (gRepeaterMode == 2) {
+        static NSString *sRepeaterId = nil;
+        if (!sRepeaterId)
+            sRepeaterId = [NSString stringWithFormat:@"%d", gRepeaterId];
+        return rfbUltraVNCRepeaterMode2Connection(gScreen, gRepeaterHost, gRepeaterPort, sRepeaterId.UTF8String);
+    }
+    return rfbReverseConnection(gScreen, gRepeaterHost, gRepeaterPort);
+}
+
+static void tvRunRepeaterConnectionLoop(void) {
+    const double retryLimit = tvRepeaterRetryLimit();
+    double retryDelay = 1.0;
+
+    tvStartNetworkPathMonitor();
+
+    while (!gShutdownRequested && !gRfbServerInactive.load(std::memory_order_acquire)) {
+        tvWaitForNetworkPath();
+        if (gShutdownRequested)
+            break;
+
+        uint64_t attemptPathGeneration = gNetworkPathGeneration.load(std::memory_order_acquire);
+        rfbClientPtr client = tvCreateReverseConnection();
+        if (gShutdownRequested)
+            break;
+        if (!client) {
+            TVPrintError("Failed to establish reverse connection to %s", gRepeaterHost);
+
+            BOOL pathChanged = tvWaitForRepeaterRetry(retryDelay, attemptPathGeneration);
+            retryDelay = pathChanged ? 1.0 : std::min(retryDelay * 2.0, retryLimit);
+            continue;
+        }
+
+        gRepeaterSocket = client->sock;
+        gRfbEventPathGeneration.store(attemptPathGeneration, std::memory_order_release);
+        tvConfigureRepeaterSocketKeepAlive(client->sock);
+
+        TVClientState *state = tvGetClientState(client);
+        if (state)
+            state->isRepeaterClient = YES;
+
+        uint64_t connectionStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        TVLog(@"Reverse connection established to %s", gRepeaterHost);
+        tvStartRfbEventThread();
+        CFRunLoopRun();
+        tvStopRfbEventThread();
+        gRepeaterSocket = -1;
+
+        if (gShutdownRequested || gRfbServerInactive.load(std::memory_order_acquire))
+            break;
+
+        uint64_t currentPathGeneration = gNetworkPathGeneration.load(std::memory_order_acquire);
+        if (currentPathGeneration != attemptPathGeneration) {
+            TVLog(@"Reconnecting immediately after network path change");
+            retryDelay = 1.0;
+            continue;
+        }
+
+        TVLog(@"Repeater connection closed");
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - connectionStartedAt >= 30ULL * NSEC_PER_SEC)
+            retryDelay = 1.0;
+        BOOL pathChanged = tvWaitForRepeaterRetry(retryDelay, currentPathGeneration);
+        retryDelay = pathChanged ? 1.0 : std::min(retryDelay * 2.0, retryLimit);
     }
 }
 
@@ -3874,39 +4113,11 @@ static void initializeAndRunRfbServer(void) {
     TVLog(@"VNC server initialized on port %d, %dx%d, name '%@'", gPort, gWidth, gHeight, gDesktopName);
 
     if (isRepeaterEnabled()) {
-        static CFTimeInterval sRetryInterval = 0.0;
-        const char *envRetryInterval = getenv("TROLLVNC_REPEATER_RETRY_INTERVAL");
-        if (envRetryInterval) {
-            sRetryInterval = atof(envRetryInterval);
-        }
-
-        static rfbClientPtr sClient = NULL;
         if (gRepeaterMode == 2) {
             TVLog(@"VNC server running in repeater mode");
-            static NSString *sRepeaterId = [NSString stringWithFormat:@"%d", gRepeaterId];
-            const char *repeaterId = [sRepeaterId UTF8String];
-            sClient = rfbUltraVNCRepeaterMode2Connection(gScreen, gRepeaterHost, gRepeaterPort, repeaterId);
         } else {
             TVLog(@"VNC server running in viewer mode");
-            sClient = rfbReverseConnection(gScreen, gRepeaterHost, gRepeaterPort);
         }
-
-        if (!sClient) {
-            TVPrintError("Failed to establish reverse connection to %s", gRepeaterHost);
-            if (sRetryInterval > 0)
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, sRetryInterval, false);
-            exit(EXIT_FAILURE);
-        }
-
-        TVClientState *st = tvGetClientState(sClient);
-        if (st) {
-            st->isRepeaterClient = YES;
-        }
-
-        TVLog(@"Reverse connection established to %s", gRepeaterHost);
-
-        // Start background event thread to pump events while in reverse mode
-        tvStartRfbEventThread();
     } else {
         // Run VNC in background thread
         rfbRunEventLoop(gScreen, cSelectTimeout, TRUE);
@@ -3918,6 +4129,7 @@ static void initializeAndRunRfbServer(void) {
 
 static void handleSignal(int signum) {
     (void)signum;
+    gShutdownRequested = 1;
     TVLog(@"Signal %d received", signum);
 
     // Best-effort: stop runloop to unwind main and allow cleanup.
@@ -4034,6 +4246,8 @@ static void dropPrivileges(void) {
 static void cleanupAndExit(int code) {
     // Stop auto discovery
     stopBonjour();
+
+    tvStopNetworkPathMonitor();
 
     // Clear all user notifications
     [[BulletinManager sharedManager] revokeAllNotifications];
@@ -4214,7 +4428,11 @@ int main(int argc, const char *argv[]) {
         tvStartControlSocketIfNeeded();
     }
 
-    CFRunLoopRun();
+    if (isRepeaterEnabled())
+        tvRunRepeaterConnectionLoop();
+    else
+        CFRunLoopRun();
+
     cleanupAndExit(EXIT_SUCCESS);
 
     return EXIT_SUCCESS;

@@ -58,6 +58,10 @@ trollvncserver_CFLAGS += -Iinclude
 trollvncserver_LDFLAGS += -Llib
 endif
 
+ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
+trollvncserver_LDFLAGS += -lroothide
+endif
+
 ifeq ($(THEOS_DEVICE_SIMULATOR),1)
 trollvncserver_LIBRARIES += vncserver
 trollvncserver_LIBRARIES += z
@@ -77,6 +81,7 @@ trollvncserver_FRAMEWORKS += CoreGraphics
 trollvncserver_FRAMEWORKS += CoreMedia
 trollvncserver_FRAMEWORKS += CoreVideo
 trollvncserver_FRAMEWORKS += Foundation
+trollvncserver_FRAMEWORKS += Network
 trollvncserver_FRAMEWORKS += IOKit
 trollvncserver_FRAMEWORKS += IOSurface
 trollvncserver_FRAMEWORKS += QuartzCore
