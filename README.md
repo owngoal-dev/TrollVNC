@@ -383,7 +383,7 @@ TrollVNC can connect to an UltraVNC Repeater in Mode II. Both the Server (TrollV
 
 Behavior when reverse is enabled: local VNC port is disabled, HTTP/WebSockets are disabled, and Bonjour/mDNS is disabled.
 
-**Optional**: set `TROLLVNC_REPEATER_RETRY_INTERVAL` (seconds) to wait before exit if the connection fails (useful when a supervisor always restarts the process).
+Reconnects start with a 1-second delay and use exponential backoff up to 30 seconds; the backoff resets after a connection remains up for 30 seconds. Set `TROLLVNC_REPEATER_RETRY_INTERVAL` (1–3600 seconds) to change the maximum backoff. When iOS reports no network path, retries pause until connectivity returns; path changes close stale sockets, and TCP keepalive detects idle dead connections as a fallback.
 
 #### C) Viewer (Client)
 
