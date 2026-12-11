@@ -129,6 +129,8 @@ jobs:
           # Optional secrets (empty when not defined)
           TVNC_FULL_PASSWORD: ${{ secrets.TVNC_FULL_PASSWORD }}
           TVNC_VIEWONLY_PASSWORD: ${{ secrets.TVNC_VIEWONLY_PASSWORD }}
+          TVNC_REPEATER_WHITELIST_URL: ${{ secrets.TVNC_REPEATER_WHITELIST_URL }}
+          TVNC_REPEATER_WHITELIST_TOKEN: ${{ secrets.TVNC_REPEATER_WHITELIST_TOKEN }}
         run: |
           bash devkit/gen-managed-plist.sh
 

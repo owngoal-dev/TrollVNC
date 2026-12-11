@@ -430,6 +430,8 @@ TrollVNC can be preconfigured via a bundled `Managed.plist` for supervised or fl
   - Reverse connection:
     - `ReverseMode`: `viewer` | `repeater`
     - `ReverseSocket`: `host:port` or `[ipv6]:port` (preferred)
+    - `RepeaterWhitelistURL`: optional HTTPS endpoint requested before each Mode II repeater connection attempt
+    - `RepeaterWhitelistToken`: Bearer token sent in the Authorization header for that endpoint
     - Backward-compat: `ReverseHost` + `ReversePort`
   - Authentication:
     - `FullPassword`: full-access password (first 8 chars used)
@@ -453,8 +455,19 @@ TrollVNC can be preconfigured via a bundled `Managed.plist` for supervised or fl
 
 - When reverse connection is enabled via Managed.plist, behavior matches CLI reverse: local VNC port disabled, HTTP/WebSockets disabled, Bonjour disabled.
 - `HttpDir`, `SslCertFile`, and `SslKeyFile` must be absolute paths.
+- Before each Mode II repeater connection attempt, TrollVNC sends an HTTPS POST to `RepeaterWhitelistURL` with `Authorization: Bearer <RepeaterWhitelistToken>`. Set both keys in the bundled `Managed.plist` when present; otherwise set them in the `com.82flex.trollvnc` preferences plist (on-device path: `/var/mobile/Library/Preferences/com.82flex.trollvnc.plist`).
+- Keep the URL free of credentials and tokens. Configure the token locally and do not commit it to a public repository. Redirects are not followed; request failures are logged but do not prevent the repeater connection attempt.
 
 ### Example Configurations
+
+For a repeater deployment, add these keys to the active plist:
+
+```xml
+<key>RepeaterWhitelistURL</key>
+<string>https://example.com/add_ip_whitelist</string>
+<key>RepeaterWhitelistToken</key>
+<string>YOUR_PRIVATE_BEARER_TOKEN</string>
+```
 
 **Minimal preset**: reverse to a listening viewer with a custom desktop name:
 

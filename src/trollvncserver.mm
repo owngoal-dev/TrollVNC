@@ -130,6 +130,8 @@ static char *gRepeaterHost = NULL;
 static int gRepeaterPort = 5500;
 static int gRepeaterId = 12345679;
 static rfbSocket gRepeaterSocket = -1;
+static NSString *gRepeaterWhitelistURL = nil;
+static NSString *gRepeaterWhitelistToken = nil;
 
 // User notifications
 static BOOL gUserClientNotifsEnabled = YES;
@@ -780,6 +782,24 @@ static void parseDaemonOptions(void) {
     NSNumber *revIdN = [prefs objectForKey:@"ReverseRepeaterID"];
     if ([revIdN isKindOfClass:[NSNumber class]] || [revIdN isKindOfClass:[NSString class]]) {
         gRepeaterId = revIdN.intValue;
+    }
+    id repeaterWhitelistURL = [prefs objectForKey:@"RepeaterWhitelistURL"];
+    if ([repeaterWhitelistURL isKindOfClass:[NSString class]]) {
+        NSString *configuredURL =
+            [repeaterWhitelistURL stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (configuredURL.length > 0)
+            gRepeaterWhitelistURL = configuredURL;
+    } else if (repeaterWhitelistURL) {
+        TVLog(@"-daemon: RepeaterWhitelistURL must be a string (ignored)");
+    }
+    id repeaterWhitelistToken = [prefs objectForKey:@"RepeaterWhitelistToken"];
+    if ([repeaterWhitelistToken isKindOfClass:[NSString class]]) {
+        NSString *configuredToken =
+            [repeaterWhitelistToken stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (configuredToken.length > 0)
+            gRepeaterWhitelistToken = configuredToken;
+    } else if (repeaterWhitelistToken) {
+        TVLog(@"-daemon: RepeaterWhitelistToken must be a string (ignored)");
     }
 
     // If reverse connection is configured, override mutually exclusive options here in daemon mode
@@ -4008,6 +4028,93 @@ static double tvRepeaterRetryLimit(void) {
     return parsed;
 }
 
+@interface TVWhitelistRequestDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+
+@implementation TVWhitelistRequestDelegate
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *_Nullable))completionHandler {
+    (void)session;
+    (void)task;
+    (void)response;
+    (void)request;
+    completionHandler(nil);
+}
+@end
+
+static void tvRequestRepeaterWhitelist(void) {
+    if (gRepeaterWhitelistURL.length == 0)
+        return;
+    if (gRepeaterWhitelistToken.length == 0) {
+        TVPrintError("RepeaterWhitelistToken is required when RepeaterWhitelistURL is configured");
+        return;
+    }
+
+    NSURLComponents *components = [NSURLComponents componentsWithString:gRepeaterWhitelistURL];
+    if (![components.scheme.lowercaseString isEqualToString:@"https"] || components.host.length == 0 ||
+        !components.URL) {
+        TVPrintError("Invalid RepeaterWhitelistURL; expected an HTTPS URL");
+        return;
+    }
+    NSCharacterSet *invalidTokenCharacters =
+        [[NSCharacterSet characterSetWithCharactersInString:
+                              @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/="] invertedSet];
+    if ([gRepeaterWhitelistToken rangeOfCharacterFromSet:invalidTokenCharacters].location != NSNotFound) {
+        TVPrintError("Invalid RepeaterWhitelistToken; expected a Bearer token");
+        return;
+    }
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:components.URL
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:8.0];
+    request.HTTPMethod = @"POST";
+    request.HTTPShouldHandleCookies = NO;
+    [request setValue:[NSString stringWithFormat:@"Bearer %@", gRepeaterWhitelistToken]
+        forHTTPHeaderField:@"Authorization"];
+    request.HTTPBody = [NSData data];
+
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.timeoutIntervalForRequest = 8.0;
+    configuration.timeoutIntervalForResource = 8.0;
+    configuration.URLCache = nil;
+    TVWhitelistRequestDelegate *delegate = [TVWhitelistRequestDelegate new];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration delegate:delegate delegateQueue:nil];
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    __block NSInteger statusCode = 0;
+    __block NSInteger errorCode = 0;
+    __block BOOL requestFailed = NO;
+
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
+                                            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                                                (void)data;
+                                                requestFailed = error != nil;
+                                                errorCode = error.code;
+                                                if ([response isKindOfClass:[NSHTTPURLResponse class]])
+                                                    statusCode = ((NSHTTPURLResponse *)response).statusCode;
+                                                dispatch_semaphore_signal(completed);
+                                            }];
+    [task resume];
+
+    if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 9 * NSEC_PER_SEC)) != 0) {
+        [task cancel];
+        [session invalidateAndCancel];
+        TVPrintError("Repeater whitelist request timed out");
+        return;
+    }
+    [session finishTasksAndInvalidate];
+
+    if (requestFailed) {
+        TVPrintError("Repeater whitelist request failed (NSURLSession error %ld)", (long)errorCode);
+    } else if (statusCode < 200 || statusCode >= 300) {
+        TVPrintError("Repeater whitelist request returned HTTP status %ld", (long)statusCode);
+    } else {
+        TVLog(@"Repeater whitelist request succeeded (HTTP %ld)", (long)statusCode);
+    }
+}
+
 static BOOL tvWaitForRepeaterRetry(double delay, uint64_t pathGeneration) {
     if (gShutdownRequested || gNetworkPathGeneration.load(std::memory_order_acquire) != pathGeneration)
         return YES;
@@ -4064,6 +4171,10 @@ static void tvRunRepeaterConnectionLoop(void) {
             break;
 
         uint64_t attemptPathGeneration = gNetworkPathGeneration.load(std::memory_order_acquire);
+        if (gRepeaterMode == 2)
+            tvRequestRepeaterWhitelist();
+        if (gShutdownRequested)
+            break;
         rfbClientPtr client = tvCreateReverseConnection();
         if (gShutdownRequested)
             break;

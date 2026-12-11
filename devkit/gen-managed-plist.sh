@@ -5,6 +5,20 @@ set -euo pipefail
 # All inputs are provided via environment variables set by the CI workflow.
 
 PLIST="prefs/TrollVNCPrefs/Resources/Managed.plist"
+REPEATER_WHITELIST_URL="${TVNC_REPEATER_WHITELIST_URL:-}"
+REPEATER_WHITELIST_TOKEN="${TVNC_REPEATER_WHITELIST_TOKEN:-}"
+
+if [[ -n "$REPEATER_WHITELIST_URL" || -n "$REPEATER_WHITELIST_TOKEN" ]]; then
+  if [[ -z "$REPEATER_WHITELIST_URL" || -z "$REPEATER_WHITELIST_TOKEN" ]]; then
+    echo "Both repeater whitelist variables must be set" >&2
+    exit 1
+  fi
+  if [[ "$REPEATER_WHITELIST_URL" != https://* ]]; then
+    echo "TVNC_REPEATER_WHITELIST_URL must use HTTPS" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$(dirname "$PLIST")"
 
 # Header
@@ -77,6 +91,8 @@ add_str SslKeyFile             "${TVNC_SSL_KEY_FILE:-}"
 # Reverse
 add_str ReverseMode            "${TVNC_REVERSE_MODE:-}"
 add_str ReverseSocket          "${TVNC_REVERSE_SOCKET:-}"
+add_str RepeaterWhitelistURL "${REPEATER_WHITELIST_URL}"
+add_str RepeaterWhitelistToken "${REPEATER_WHITELIST_TOKEN}"
 # Auth passwords
 add_str FullPassword           "${TVNC_FULL_PASSWORD:-}"
 add_str ViewOnlyPassword       "${TVNC_VIEWONLY_PASSWORD:-}"
