@@ -70,7 +70,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
 
     strategy:
       matrix:
@@ -108,6 +108,10 @@ jobs:
         with:
           xcode-version: "16.2"
 
+      - name: Install iOS 18.2 platform
+        if: ${{ matrix.scheme == 'bootstrap' }}
+        run: xcodebuild -downloadPlatform iOS -buildVersion 18.2
+
       - name: Generate Managed.plist (managed build)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.is_managed == true }}
         env:
@@ -141,8 +145,21 @@ jobs:
 
       - name: Build package (${{ matrix.scheme }})
         run: |
+          set -o pipefail
           source devkit/${{ matrix.scheme }}.sh
-          FINALPACKAGE=1 gmake clean package
+          if [ "${{ matrix.scheme }}" = "bootstrap" ]; then
+            FINALPACKAGE=1 gmake clean package messages=yes 2>&1 | tee build-bootstrap-raw.log
+          else
+            FINALPACKAGE=1 gmake clean package
+          fi
+
+      - name: Upload raw bootstrap build log
+        if: ${{ always() && matrix.scheme == 'bootstrap' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-build-log-bootstrap
+          path: build-bootstrap-raw.log
+          if-no-files-found: warn
 
       - name: Prepare artifacts
         run: |
@@ -181,7 +198,7 @@ jobs:
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/release'
     needs: build
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout repository
