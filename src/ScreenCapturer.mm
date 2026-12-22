@@ -23,6 +23,7 @@
 #import <UIKit/UIGeometry.h>
 #import <UIKit/UIImage.h>
 #import <UIKit/UIScreen.h>
+#import <atomic>
 #import <mach/mach.h>
 
 #import "Control.h"
@@ -158,6 +159,8 @@ void CARenderServerRenderDisplay(kern_return_t a, CFStringRef b, IOSurfaceRef su
 #pragma mark - Rendering
 
 static CFIndex sDirtyFrameCount = 0;
+// Refresh requests can arrive off the display-link thread.
+static std::atomic<bool> sForceNextFrame(false);
 
 - (BOOL)renderDisplayToScreenSurface:(IOSurfaceRef)dstSurface {
 #if TARGET_OS_SIMULATOR
@@ -180,7 +183,8 @@ static CFIndex sDirtyFrameCount = 0;
     });
 
     CFIndex dirtyFrameCount = CARenderServerGetDirtyFrameCount(NULL);
-    if (dirtyFrameCount == sDirtyFrameCount) {
+    const bool force = sForceNextFrame.exchange(false, std::memory_order_relaxed);
+    if (!force && dirtyFrameCount == sDirtyFrameCount) {
         return NO; // No change
     }
 
@@ -295,6 +299,8 @@ static CFIndex sDirtyFrameCount = 0;
         }
 #endif
 
+        // Capture the initial frame even if the dirty count hasn't changed since the last session.
+        [self forceNextFrameUpdate];
         [mDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     };
 
@@ -383,7 +389,7 @@ static CFIndex sDirtyFrameCount = 0;
 }
 
 - (void)forceNextFrameUpdate {
-    sDirtyFrameCount = 0; // Force next frame to be treated as dirty
+    sForceNextFrame.store(true, std::memory_order_relaxed);
 }
 
 #pragma mark - Private Methods
